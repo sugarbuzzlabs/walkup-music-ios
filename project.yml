@@ -30,3 +30,21 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         LSApplicationQueriesSchemes:
           - spotify
+  WalkoutDJTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+    dependencies:
+      - target: WalkoutDJ
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+schemes:
+  WalkoutDJ:
+    build:
+      targets:
+        WalkoutDJ: all
+        WalkoutDJTests: [test]
+    test:
+      targets:
+        - WalkoutDJTests

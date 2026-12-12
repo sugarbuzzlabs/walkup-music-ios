@@ -22,12 +22,14 @@ final class AudioManager: NSObject, ObservableObject {
     private var autoStopTimer: Timer?
     private var progressTimer: Timer?
     private var fadeTimer: Timer?
+    private var fadeStep = 0
+    private var fadeGeneration = UUID()
     private var sessionConfigured = false
 
     // Playlist queue
     private var playlistURLs: [URL] = []
     private var playlistStartTimes: [TimeInterval] = []
-    private var shuffledOrder: [Int] = []
+    private var playbackQueue = PlaybackQueue(count: 0)
     private var onPlaybackFinished: (() -> Void)?
 
     // Ducking
@@ -170,16 +172,18 @@ final class AudioManager: NSObject, ObservableObject {
         let steps = 20
         let interval = duration / Double(steps)
         let volumeStep = startVolume / Float(steps)
-        var currentStep = 0
+        fadeStep = 0
+        let generation = fadeGeneration
 
         fadeTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                currentStep += 1
-                let newVolume = max(0, startVolume - volumeStep * Float(currentStep))
+                guard self.fadeGeneration == generation else { return }
+                self.fadeStep += 1
+                let newVolume = max(0, startVolume - volumeStep * Float(self.fadeStep))
                 self.player?.volume = newVolume
 
-                if currentStep >= steps {
+                if self.fadeStep >= steps {
                     self.stopFade()
                     self.stop()
                 }
@@ -195,6 +199,7 @@ final class AudioManager: NSObject, ObservableObject {
     }
 
     private func stopFade() {
+        fadeGeneration = UUID()
         fadeTimer?.invalidate()
         fadeTimer = nil
     }
@@ -247,71 +252,48 @@ final class AudioManager: NSObject, ObservableObject {
         isShuffled = shuffle
         playlistIndex = 0
 
-        if shuffle {
-            shuffledOrder = Array(0..<urls.count).shuffled()
-        } else {
-            shuffledOrder = Array(0..<urls.count)
-        }
+        let order = Array(0..<urls.count)
+        playbackQueue = PlaybackQueue(order: shuffle ? order.shuffled() : order)
+        playlistIndex = playbackQueue.currentIndex ?? 0
 
         guard !urls.isEmpty else { return }
         playTrackAtCurrentIndex(volume: volume)
     }
 
     func playlistNext(volume: Float? = nil) {
-        guard !playlistURLs.isEmpty else { return }
-        playlistIndex += 1
-        if isRepeating && playlistIndex >= playlistURLs.count {
-            playlistIndex = 0
-        }
-        guard playlistIndex < playlistURLs.count else {
+        guard let index = playbackQueue.advance(repeating: isRepeating) else {
+            playlistIndex = playlistURLs.count
             stop()
             return
         }
+        playlistIndex = index
         playTrackAtCurrentIndex(volume: volume)
     }
 
     func playlistPrevious(volume: Float? = nil) {
-        guard !playlistURLs.isEmpty else { return }
-        // If more than 3 seconds in, restart current track
-        if currentTime > 3 {
-            let idx = effectiveIndex
-            let url = playlistURLs[idx]
-            let startTime = playlistStartTimes[idx]
-            loadAndPlay(url: url, startTime: startTime, volume: volume)
-            onPlaybackFinished = { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.playlistNext(volume: volume)
-                }
-            }
-            return
-        }
-        playlistIndex = max(0, playlistIndex - 1)
+        let startTime = playbackQueue.currentIndex.map {
+            playbackQueue.startTime(for: $0, in: playlistStartTimes)
+        } ?? 0
+        guard let index = playbackQueue.previous(elapsed: currentTime - startTime) else { return }
+        playlistIndex = index
         playTrackAtCurrentIndex(volume: volume)
     }
 
     func toggleShuffle() {
         isShuffled.toggle()
-        if isShuffled {
-            shuffledOrder = Array(0..<playlistURLs.count).shuffled()
-        } else {
-            shuffledOrder = Array(0..<playlistURLs.count)
-        }
+        let indices = Array(0..<playlistURLs.count)
+        playbackQueue.setOrder(isShuffled ? indices.shuffled() : indices)
+        playlistIndex = playbackQueue.currentIndex ?? playlistURLs.count
     }
 
     func toggleRepeat() {
         isRepeating.toggle()
     }
 
-    private var effectiveIndex: Int {
-        guard !shuffledOrder.isEmpty, playlistIndex < shuffledOrder.count else { return 0 }
-        return shuffledOrder[playlistIndex]
-    }
-
     private func playTrackAtCurrentIndex(volume: Float? = nil) {
-        let idx = effectiveIndex
-        guard idx < playlistURLs.count else { return }
+        guard let idx = playbackQueue.currentIndex, playlistURLs.indices.contains(idx) else { return }
         let url = playlistURLs[idx]
-        let startTime = idx < playlistStartTimes.count ? playlistStartTimes[idx] : 0
+        let startTime = playbackQueue.startTime(for: idx, in: playlistStartTimes)
         loadAndPlay(url: url, startTime: startTime, volume: volume)
         onPlaybackFinished = { [weak self] in
             Task { @MainActor [weak self] in
